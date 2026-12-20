@@ -27,6 +27,12 @@ interface ConnectionList {
 /** Login or security check was never completed; continuing would only record bad data. */
 class AuthRequiredError extends Error {}
 
+/** LinkedIn stopped serving profile data; continuing would only record bad data. */
+class BlockedError extends Error {}
+
+/** This many profiles in a row without an Experience entry means pages aren't loading properly. */
+const MAX_CONSECUTIVE_FALLBACKS = 5;
+
 interface CliOptions {
   profilePath?: string;
   limit?: number;
@@ -81,8 +87,106 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function jitter(baseMs: number, spreadMs = 1500): number {
-  return baseMs + Math.floor(Math.random() * spreadMs);
+function randomBetween(minMs: number, maxMs: number): number {
+  return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
+}
+
+/**
+ * Picks a human-like delay across varied buckets (quick 1s glances, 3-6s reads,
+ * and occasional 8-18s pauses) scaled around `baseMs`.
+ */
+function humanDelayMs(baseMs = 3500): number {
+  const scale = baseMs / 3500;
+  const roll = Math.random();
+  let raw: number;
+  if (roll < 0.25) {
+    raw = randomBetween(800, 2200);
+  } else if (roll < 0.7) {
+    raw = randomBetween(2500, 6200);
+  } else if (roll < 0.9) {
+    raw = randomBetween(6500, 11500);
+  } else {
+    raw = randomBetween(12000, 19000);
+  }
+  return Math.max(600, Math.round(raw * scale));
+}
+
+async function humanScroll(page: Page): Promise<void> {
+  const steps = randomBetween(1, 3);
+  for (let i = 0; i < steps; i++) {
+    const delta = randomBetween(220, 680);
+    await page.evaluate((y) => window.scrollBy({ top: y, behavior: 'smooth' }), delta).catch(() => {});
+    await sleep(randomBetween(350, 1100));
+  }
+  if (Math.random() < 0.3) {
+    const up = randomBetween(100, 300);
+    await page.evaluate((y) => window.scrollBy({ top: -y, behavior: 'smooth' }), up).catch(() => {});
+    await sleep(randomBetween(250, 700));
+  }
+}
+
+const LINKEDIN_DETOURS = [
+  'https://www.linkedin.com/feed/',
+  'https://www.linkedin.com/mynetwork/',
+  'https://www.linkedin.com/jobs/',
+  'https://www.linkedin.com/notifications/',
+];
+
+const EXTERNAL_SITES = [
+  'https://news.ycombinator.com/',
+  'https://en.wikipedia.org/wiki/Special:Random',
+  'https://github.com/explore',
+  'https://developer.mozilla.org/en-US/',
+  'https://stackoverflow.com/questions',
+  'https://www.bbc.com/news',
+  'https://apnews.com/',
+];
+
+function pickRandom<T>(items: readonly T[]): T {
+  return items[Math.floor(Math.random() * items.length)];
+}
+
+/**
+ * Occasionally browses another LinkedIn section or opens an external site in a
+ * temporary tab so traffic is not a pure stream of profile experience pages.
+ */
+async function maybeVisitNaturalDetour(page: Page): Promise<void> {
+  if (Math.random() >= 0.18) return;
+
+  if (Math.random() < 0.55) {
+    const url = pickRandom(LINKEDIN_DETOURS);
+    console.log(`  Taking a natural detour to ${url}...`);
+    try {
+      await gotoAuthenticated(
+        page,
+        url,
+        'LinkedIn requires login or a security check in Firefox. Please complete it in the browser window.'
+      );
+      await sleep(randomBetween(1200, 3500));
+      await humanScroll(page);
+      await sleep(humanDelayMs(3000));
+    } catch (err) {
+      if (isFatal(err, page)) throw err;
+    }
+    return;
+  }
+
+  const externalUrl = pickRandom(EXTERNAL_SITES);
+  console.log(`  Visiting external site in another tab: ${externalUrl}...`);
+  let tab: Page | null = null;
+  try {
+    tab = await page.context().newPage();
+    await tab.goto(externalUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
+    await sleep(randomBetween(1500, 4000));
+    await humanScroll(tab);
+    await sleep(randomBetween(1500, 6000));
+  } catch {
+    // External sites may time out or block; ignore and return to LinkedIn
+  } finally {
+    if (tab && !tab.isClosed()) {
+      await tab.close().catch(() => {});
+    }
+  }
 }
 
 function csvEscape(value: string): string {
@@ -131,11 +235,21 @@ async function isAuthOrChallenge(page: Page): Promise<boolean> {
   return hasCaptcha;
 }
 
+/** Errors that every later profile would hit too. */
+function isFatal(err: unknown, page: Page): boolean {
+  return err instanceof AuthRequiredError || err instanceof BlockedError || page.isClosed();
+}
+
 /** Navigates to a URL, pausing for the user until any login or security check is cleared. */
 async function gotoAuthenticated(page: Page, url: string, promptText: string): Promise<void> {
   const maxPrompts = 3;
   for (let attempt = 0; ; attempt++) {
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    const status = response?.status();
+    // LinkedIn uses the non-standard status 999 for refused requests
+    if (status === 429 || status === 999) {
+      throw new BlockedError(`LinkedIn refused the request (HTTP ${status}); stopping.`);
+    }
     if (!(await isAuthOrChallenge(page))) return;
     if (attempt >= maxPrompts) {
       throw new AuthRequiredError('LinkedIn still requires login or a security check; stopping.');
@@ -222,7 +336,7 @@ async function collectConnections(page: Page, limit?: number): Promise<Connectio
       });
     }
 
-    await sleep(jitter(1400, 1000));
+    await sleep(humanDelayMs(1600));
   }
 
   const all = Array.from(collected.values());
@@ -236,7 +350,18 @@ async function collectConnections(page: Page, limit?: number): Promise<Connectio
 async function extractLatestExperience(
   page: Page,
   seed: ConnectionSeed
-): Promise<{ companyName: string; role: string }> {
+): Promise<{ companyName: string; role: string; fromHeadline: boolean }> {
+  // Often visit the main profile first and scroll a bit before opening experience details
+  if (Math.random() < 0.45) {
+    await gotoAuthenticated(
+      page,
+      seed.profileUrl,
+      `Security check / login prompted while visiting ${seed.name}. Please resolve it in Firefox.`
+    );
+    await sleep(randomBetween(900, 3200));
+    await humanScroll(page);
+  }
+
   // The details page lists experience straight away; on the main profile it only loads on scroll
   await gotoAuthenticated(
     page,
@@ -252,7 +377,12 @@ async function extractLatestExperience(
     .waitFor({ state: 'attached', timeout: 8000 })
     .then(() => true)
     .catch(() => false);
-  if (hasEntry) await page.waitForTimeout(500);
+  if (hasEntry) {
+    await sleep(randomBetween(450, 2200));
+    if (Math.random() < 0.35) {
+      await humanScroll(page);
+    }
+  }
 
   const extracted = !hasEntry ? { companyName: '', role: '' } : await firstEntry.evaluate((entry) => {
     // Matches date captions such as "Jan 2020 - Present · 3 yrs" or "Jan 2020 · 1 mo"
@@ -288,7 +418,7 @@ async function extractLatestExperience(
   });
 
   if (extracted.companyName || extracted.role) {
-    return extracted;
+    return { ...extracted, fromHeadline: false };
   }
 
   // Fallback to headline if Experience section is hidden/empty
@@ -296,12 +426,13 @@ async function extractLatestExperience(
   // e.g. "SDE @ Acme | Speaker": only the first segment describes the current job
   const match = seed.headline.split('|')[0].match(/^(.+?)\s+(?:at\s+|@\s*)(.+)$/i);
   if (match) {
-    return { role: match[1].trim(), companyName: match[2].trim() };
+    return { role: match[1].trim(), companyName: match[2].trim(), fromHeadline: true };
   }
 
   return {
     role: seed.headline,
     companyName: '',
+    fromHeadline: true,
   };
 }
 
@@ -369,6 +500,21 @@ async function main(): Promise<void> {
       console.log(`Resuming: ${doneMap.size}/${seeds.length} profiles already processed.`);
     }
 
+    const save = () => {
+      const allRecords = Array.from(doneMap.values());
+      fs.writeFileSync(CHECKPOINT_FILE, JSON.stringify(allRecords, null, 2), 'utf8');
+      writeCsv(allRecords);
+    };
+
+    // Headline-only records are held back until a later profile loads normally, so that
+    // profiles LinkedIn didn't serve are retried on resume instead of being marked done
+    let unconfirmed: ConnectionRecord[] = [];
+    const saveUnconfirmed = () => {
+      for (const r of unconfirmed) doneMap.set(r.profileLink, r);
+      unconfirmed = [];
+      save();
+    };
+
     let failed = 0;
     for (let i = 0; i < seeds.length; i++) {
       const seed = seeds[i];
@@ -383,22 +529,43 @@ async function main(): Promise<void> {
           role: exp.role,
           profileLink: seed.profileUrl,
         };
-        doneMap.set(seed.profileUrl, record);
+        unconfirmed.push(record);
+        if (!exp.fromHeadline) {
+          saveUnconfirmed();
+        } else if (unconfirmed.length >= MAX_CONSECUTIVE_FALLBACKS) {
+          throw new BlockedError(
+            `No Experience data for ${unconfirmed.length} profiles in a row; LinkedIn is probably limiting this account. ` +
+              'Stopping. These profiles were not saved and will be retried on the next run.'
+          );
+        }
 
-        const allRecords = Array.from(doneMap.values());
-        fs.writeFileSync(CHECKPOINT_FILE, JSON.stringify(allRecords, null, 2), 'utf8');
-        writeCsv(allRecords);
+        // Occasionally glance at another section on the same profile
+        if (Math.random() < 0.2) {
+          const extraSection = pickRandom(['skills', 'education']);
+          await gotoAuthenticated(
+            page,
+            `${seed.profileUrl}/details/${extraSection}/`,
+            `Security check / login prompted while visiting ${seed.name}. Please resolve it in Firefox.`
+          ).catch((err) => {
+            if (isFatal(err, page)) throw err;
+          });
+          await sleep(randomBetween(1000, 3500));
+        }
       } catch (err) {
         // Every later profile would fail the same way, so stop here; progress is already saved
-        if (err instanceof AuthRequiredError || page.isClosed()) throw err;
+        if (isFatal(err, page)) throw err;
         failed++;
         console.warn(`Failed on ${seed.profileUrl}:`, (err as Error).message);
       }
 
-      await sleep(jitter(opts.delayMs, 1800));
+      await maybeVisitNaturalDetour(page);
+      // --delay-ms is documented as the base delay, so never wait less than that
+      const waitMs = Math.max(opts.delayMs, humanDelayMs(opts.delayMs));
+      console.log(`  Waiting ${(waitMs / 1000).toFixed(1)}s...`);
+      await sleep(waitMs);
     }
 
-    writeCsv(Array.from(doneMap.values()));
+    saveUnconfirmed();
     console.log(`\nDone! Exported ${doneMap.size} connections to ${CSV_FILE}`);
     if (failed > 0) {
       console.warn(`${failed} profiles failed; run again without --no-resume to retry them.`);
