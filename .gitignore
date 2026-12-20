@@ -1,0 +1,7 @@
+node_modules/
+data/
+.ff-session-profile/
+dist/
+*.log
+.env*
+*.csv

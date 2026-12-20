@@ -1,0 +1,19 @@
+{
+  "name": "linkedin-connections-agent",
+  "version": "1.0.0",
+  "description": "Local Playwright Firefox agent that exports LinkedIn connections with their latest company and role to CSV.",
+  "private": true,
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "install-browser": "npx playwright install firefox"
+  },
+  "dependencies": {
+    "playwright": "^1.66.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}
